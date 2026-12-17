@@ -1,6 +1,9 @@
 target/
 models/
+models.zip
+dist/
 .git/
+.github/
 .gitignore
 .env
 .DS_Store

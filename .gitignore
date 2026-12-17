@@ -4,10 +4,14 @@
 
 # Models (large, downloaded separately)
 /models/
+/models.zip
 *.safetensors
 *.bin
 *.pth
 *.gguf
+
+# Release packaging output
+/dist/
 
 # Local environment
 .env

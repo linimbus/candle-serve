@@ -8,7 +8,7 @@ Type=simple
 User=candle
 Group=candle
 WorkingDirectory=/opt/candle-serve
-ExecStart=/opt/candle-serve/target/release/candle-serve serve --config /opt/candle-serve/config/config.toml
+ExecStart=/opt/candle-serve/bin/candle-serve serve --config /opt/candle-serve/config/config.toml
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=candle_serve=info,tower_http=info

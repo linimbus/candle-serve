@@ -42,7 +42,7 @@
 |---|---|
 | 内存 | 建议 8 GB+；只跑一个 0.5B 模型时 4 GB 可运行 |
 | 磁盘 | 模型约 5.2 GB + 编译产物约 2 GB |
-| Rust | 1.82+（脚本会自动安装 stable） |
+| Rust | 1.82+（仅源码构建需要，脚本会自动安装 stable；使用 release 二进制包不需要） |
 | macOS | Xcode Command Line Tools |
 | Linux | `gcc`/`g++`、`make`（`build-essential`） |
 | Windows | Visual Studio 2022 Build Tools（勾选“使用 C++ 的桌面开发”） |
@@ -374,60 +374,352 @@ chat = "qwen2.5-0.5b-instruct"
 
 ---
 
-## 8. 部署方式
+## 8. 发布独立二进制（Release）
 
-### 8.1 Shell 脚本
+发布物是「单文件二进制 + 配置 + 运行脚本 + 服务文件」的压缩包，目标机器**不需要安装 Rust、Python 或保留源码目录**。模型不打包进二进制，首次部署时用包内脚本下载模型，或把已有 `models/` 目录拷过去。
+
+### 8.1 发布产物
+
+| 平台 | Rust target | 压缩包 | 运行要求 |
+|---|---|---|---|
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | `.tar.gz` | glibc 2.35+（Ubuntu 22.04+、Debian 12+、RHEL 10+），x86_64 CPU |
+| Windows x64 | `x86_64-pc-windows-msvc` | `.zip` | Windows 10/11 x64；默认静态链接 MSVC 运行库 |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `.tar.gz` | macOS 13+，M1/M2/M3/M4 |
+| macOS Intel | `x86_64-apple-darwin` | `.tar.gz` | macOS 13+，x86_64 |
+| Docker（可选） | 多阶段 CPU 镜像 | `docker compose up -d --build` | Docker Engine / Desktop |
+
+默认 release 二进制是 **CPU 版本**，开箱即用。需要 Metal / CUDA 时按「设备与精度」自行编译，或执行 `FEATURES="metal" ./scripts/package.sh` 打包 macOS 版本。GitHub Release 包内不包含模型权重（4 个模型约 4.8 GB，超过 GitHub Release 单文件 2 GB 限制），模型由下载器在目标机获取或单独拷贝 `models/`。
+
+### 8.2 压缩包结构
+
+```text
+candle-serve-<version>-<target>/
+├── bin/
+│   └── candle-serve            # Windows 为 candle-serve.exe
+├── config/
+│   └── config.toml             # models_dir = "../models"
+├── models/                     # 空目录，下载或拷贝模型到这里
+├── scripts/
+│   ├── run.sh / run.ps1        # 启动服务
+│   ├── download.sh / download.ps1
+│   └── proxy.env / proxy.ps1   # 下载代理
+├── deploy/
+│   ├── candle-serve.service    # Linux systemd
+│   └── com.candle-serve.plist  # macOS launchd
+├── README.md
+├── LICENSE
+└── VERSION
+```
+
+### 8.3 目标机使用
+
+Linux / macOS：
+
+```bash
+tar -xzf candle-serve-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+cd candle-serve-0.1.0-x86_64-unknown-linux-gnu
+./bin/candle-serve --version
+
+# 下载模型到 ./models（也可以直接把已有 models/ 目录拷进来）
+./scripts/download.sh
+
+# 启动服务，默认 0.0.0.0:8080
+./scripts/run.sh
+```
+
+Windows PowerShell：
+
+```powershell
+Expand-Archive .\candle-serve-0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath C:\
+cd C:\candle-serve-0.1.0-x86_64-pc-windows-msvc
+.\bin\candle-serve.exe --version
+.\scripts\download.ps1
+.\scripts\run.ps1
+```
+
+运行脚本会自动优先使用 `bin/candle-serve(.exe)`，找不到时才回退到源码目录的 `target/release`，因此同一套脚本在源码仓库和 release 包中都能用。`--config`、`--port`、`--device`、`--api-key` 等参数仍然可以透传，例如 `./scripts/run.sh --port 9000`。
+
+### 8.4 本地打包
+
+Linux / macOS：
+
+```bash
+# 打当前主机的包，产物在 dist/
+./scripts/package.sh
+
+# 指定 target、版本、输出目录或额外 Cargo features
+./scripts/package.sh --target aarch64-apple-darwin --version 0.1.0 --output dist
+FEATURES="metal" ./scripts/package.sh
+
+# 跳过重新编译，只打包已经存在的 target/release/candle-serve
+./scripts/package.sh --skip-build
+```
+
+Windows：
+
+```powershell
+.\scripts\package.ps1
+.\scripts\package.ps1 -Target x86_64-pc-windows-msvc -Version 0.1.0 -Output dist
+.\scripts\package.ps1 -SkipBuild
+```
+
+每个平台生成：
+
+```text
+dist/
+├── candle-serve-<version>-<target>.tar.gz   # Linux / macOS
+├── candle-serve-<version>-<target>.zip      # Windows
+└── candle-serve-<version>-<target>.*.sha256
+```
+
+交叉编译提示：
+
+- **macOS**：在 Apple Silicon 上可以同时打 `aarch64-apple-darwin` 与 `x86_64-apple-darwin`，需要先 `rustup target add x86_64-apple-darwin`；也可以分别在 Intel / Apple Silicon 机器上打原生包。
+- **Linux**：建议在目标发行版支持的最老 glibc 环境（如 `ubuntu-22.04`）构建；在 Ubuntu 24.04 上构建的二进制可能无法在 Debian 12 上运行。
+- **Windows**：`package.ps1` 默认设置 `RUSTFLAGS="-C target-feature=+crt-static"`，生成不依赖 VC++ Redistributable 的单个 `.exe`；如已有自定义 `RUSTFLAGS` 会尊重原值。
+- **CUDA**：release 流程不构建 CUDA 版本；需要时在带 CUDA 工具链的机器上执行 `CANDLE_CUDA=1 ./scripts/build.sh`，然后按相同目录结构手工打包或修改 `.github/workflows/release.yml` 的矩阵。
+
+### 8.5 使用 GitHub Actions 自动发布
+
+仓库已包含两个 workflow：
+
+- `.github/workflows/ci.yml`：在 Ubuntu、Windows、macOS 上运行测试，并在 Ubuntu 上运行 `cargo fmt --check` / `clippy -D warnings`。
+- `.github/workflows/release.yml`：推送 `v*` tag 时并行构建 4 个平台的独立包，生成 `.sha256`，并自动创建 GitHub Release；也可以手动 `workflow_dispatch` 只构建 artifact 不发布。
+
+发布步骤：
+
+```bash
+# 1) 版本号必须与 tag 一致；当前 Cargo.toml 为 0.1.0，发布 1.0.0 前先修改：
+#    Cargo.toml: version = "1.0.0"
+#    然后在本地 cargo check 一次，让 Cargo.lock 同步版本号
+git add Cargo.toml Cargo.lock
+git commit -m "release v1.0.0"
+git push origin main
+
+# 2) 打 tag 并推送，触发 Release workflow
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+注意：
+
+- workflow 会校验 **tag 去掉 `v` 后必须等于 `Cargo.toml` 的 `version`**，不一致会直接失败，避免包名和二进制 `--version` 不一致。
+- 只推分支不会发布 Release；推 `v*` tag 才会创建 GitHub Release。也可以在 Actions 页面手动触发 `Release`，下载 workflow artifact 自行分发。
+- Release assets 包含 4 个平台压缩包及各自的 `.sha256`，不包含模型和 `models.zip`。
+- 不要把 `models/` 或 `models.zip` 提交到 Git；模型请通过下载器、内网文件服务器或对象存储分发。
+
+### 8.6 签名与运行库说明
+
+- **macOS**：打包脚本会做 ad-hoc 签名（`codesign --force --sign -`），便于 Apple Silicon 启动。公开分发建议使用 Developer ID 签名并 notarize；未签名/未公证的包首次运行可能被 Gatekeeper 拦截，可执行 `xattr -dr com.apple.quarantine candle-serve-*.tar.gz` 或在「系统设置 → 隐私与安全性」中允许。
+- **Windows**：静态 CRT 版本不依赖 VC++ 运行库；未做代码签名时 SmartScreen 可能提示“未知发布者”，正式分发建议用 `signtool` 签名。
+- **Linux**：release 包依赖 glibc（≥2.35）和系统基础库，不依赖 Rust、OpenSSL 或 Python；需要更老的发行版时，可在对应系统上构建或改用 Docker。
+- **模型**：BGE-M3 的 `pytorch_model.bin` 通过 Candle 的 pickle 读取器加载，请只分发可信来源的模型文件。
+
+---
+
+## 9. 部署方式
+
+### 9.1 手动部署与启动（Linux / macOS / Windows）
+
+不依赖任何脚本，三步即可跑起来：解压 → 下载模型 → 启动。下面的命令假设已经拿到 release 包（见第 8 节），或者已在本机执行过 `cargo build --release`。
+
+通用说明：
+
+- `config/config.toml` 中 `models_dir = "../models"` 是相对于配置文件所在目录解析的，所以启动时务必带 `--config`。
+- 模型约 4.8 GB。下载慢或直连失败时加 `--endpoint https://hf-mirror.com` 和 `--proxy http://192.168.3.3:8090`；已有 `models/` 目录时直接跳过下载。
+- 服务默认监听 `0.0.0.0:8080`，本机验证用 `http://127.0.0.1:8080`。
+- `--config` 是全局参数，放在子命令前后都可以；`--host`、`--port`、`--api-key`、`--device` 只属于 `serve`。
+
+#### Linux（x86_64）
+
+```bash
+# 1) 解压
+tar -xzf candle-serve-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+cd candle-serve-0.1.0-x86_64-unknown-linux-gnu
+
+# 2) 下载模型（已有 models/ 时跳过）
+./bin/candle-serve download --output ./models \
+  --endpoint https://hf-mirror.com \
+  --proxy http://192.168.3.3:8090
+
+# 3) 前台启动（Ctrl+C 退出）
+./bin/candle-serve serve --config config/config.toml
+
+# 常用覆盖项：监听地址 / 端口 / 设备 / API Key
+./bin/candle-serve serve --config config/config.toml \
+  --host 0.0.0.0 --port 8080 --device cpu
+
+# 4) 后台启动
+nohup ./bin/candle-serve serve --config config/config.toml \
+  > candle-serve.log 2>&1 &
+echo $! > candle-serve.pid
+
+# 5) 验证
+curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8080/v1/models
+
+# 6) 停止
+kill "$(cat candle-serve.pid)"
+```
+
+源码目录部署时把 `./bin/candle-serve` 换成 `./target/release/candle-serve` 即可，其余命令不变。
+
+#### macOS（Apple Silicon / Intel）
+
+```bash
+# 1) 解压（Intel 机器换成 x86_64-apple-darwin 包）
+tar -xzf candle-serve-0.1.0-aarch64-apple-darwin.tar.gz
+cd candle-serve-0.1.0-aarch64-apple-darwin
+
+# 2) 解除 Gatekeeper 隔离标记（未公证的包首次运行会被拦截）
+xattr -dr com.apple.quarantine .
+# 或在「系统设置 → 隐私与安全性」中点击“仍要打开”
+
+# 3) 下载模型（已有 models/ 时跳过）
+./bin/candle-serve download --output ./models \
+  --endpoint https://hf-mirror.com \
+  --proxy http://192.168.3.3:8090
+
+# 4) 前台启动
+./bin/candle-serve serve --config config/config.toml
+
+# 5) 后台启动
+nohup ./bin/candle-serve serve --config config/config.toml \
+  > candle-serve.log 2>&1 &
+echo $! > candle-serve.pid
+
+# 6) 验证与停止
+curl -s http://127.0.0.1:8080/health
+kill "$(cat candle-serve.pid)"
+```
+
+需要 Metal 加速时，用 `FEATURES="metal" ./scripts/package.sh` 重新打包，或源码执行 `CANDLE_METAL=1 ./scripts/build.sh`，然后在 `config.toml` 里设 `device = "metal"`（需要完整 Xcode）。
+
+#### Windows（PowerShell）
+
+```powershell
+# 1) 解压
+Expand-Archive .\candle-serve-0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath C:\
+cd C:\candle-serve-0.1.0-x86_64-pc-windows-msvc
+
+# 2) 下载模型（已有 models\ 时跳过）
+.\bin\candle-serve.exe download --output .\models `
+  --endpoint https://hf-mirror.com `
+  --proxy http://192.168.3.3:8090
+
+# 3) 前台启动（Ctrl+C 退出）
+.\bin\candle-serve.exe serve --config config\config.toml
+
+# 覆盖监听端口 / 设备
+.\bin\candle-serve.exe serve --config config\config.toml --port 8080 --device cpu
+
+# 4) 后台启动（隐藏窗口，日志写入文件）
+Start-Process -FilePath "$PWD\bin\candle-serve.exe" `
+  -ArgumentList "serve","--config","$PWD\config\config.toml" `
+  -RedirectStandardOutput "$PWD\candle-serve.log" `
+  -RedirectStandardError  "$PWD\candle-serve.err.log" `
+  -WindowStyle Hidden
+
+# 5) 验证
+Invoke-RestMethod http://127.0.0.1:8080/health
+Invoke-RestMethod http://127.0.0.1:8080/v1/models
+
+# 6) 停止
+Get-Process candle-serve -ErrorAction SilentlyContinue | Stop-Process
+```
+
+如果 PowerShell 执行策略阻止脚本，可先执行 `Set-ExecutionPolicy -Scope Process Bypass`；这不影响直接运行 `candle-serve.exe`。
+
+#### 常用操作对照
+
+| 操作 | Linux / macOS | Windows |
+|---|---|---|
+| 前台启动 | `./bin/candle-serve serve --config config/config.toml` | `.\bin\candle-serve.exe serve --config config\config.toml` |
+| 指定端口 | `--port 9000` | `--port 9000` |
+| 指定设备 | `--device cpu` / `metal` / `cuda` | `--device cpu` / `cuda` |
+| 设置 API Key | `--api-key sk-local` | `--api-key sk-local` |
+| 查看模型状态 | `./bin/candle-serve models --config config/config.toml` | `.\bin\candle-serve.exe models --config config\config.toml` |
+| 校验配置 | `./bin/candle-serve check --config config/config.toml` | `.\bin\candle-serve.exe check --config config\config.toml` |
+| 停止后台进程 | `kill "$(cat candle-serve.pid)"` | `Get-Process candle-serve \| Stop-Process` |
+
+也可以用环境变量代替命令行参数：`CANDLE_SERVE_CONFIG`、`CANDLE_SERVE_HOST`、`CANDLE_SERVE_PORT`、`CANDLE_SERVE_API_KEY`、`CANDLE_SERVE_DEVICE`、`CANDLE_SERVE_MODELS_DIR`，详见第 7 节。
+
+### 9.2 脚本部署
 
 - `scripts/build.sh`：编译 release，可在 macOS/Linux 使用；`CANDLE_NATIVE=0` 可关闭 `target-cpu=native`。
 - `scripts/run.sh`：启动服务，透传 `--port`、`--device` 等参数。
 - `scripts/download.sh`：下载模型并自动续传。
 - `scripts/quickstart.sh`：安装 Rust、下载、编译、启动。
 - `scripts/install_rust.sh`：安装 Rust。
+- `scripts/package.sh` / `scripts/package.ps1`：构建并打包独立 release 压缩包。
 
-### 8.2 Windows PowerShell
+Windows 对应文件：`install_rust.ps1`、`build.ps1`、`download.ps1`、`run.ps1`、`quickstart.ps1`。
 
-对应文件：`install_rust.ps1`、`build.ps1`、`download.ps1`、`run.ps1`、`quickstart.ps1`。
+### 9.3 systemd（Linux）
 
-使用 NSSM 注册为 Windows 服务（可选）：
-
-```powershell
-nssm install candle-serve "C:\candle-serve\target\release\candle-serve.exe" `
-  "serve --config C:\candle-serve\config\config.toml"
-nssm set candle-serve AppDirectory "C:\candle-serve"
-nssm start candle-serve
-```
-
-### 8.3 systemd（Linux）
+把 release 包解压/移动到 `/opt/candle-serve`（包内已经是 `bin/`、`config/`、`models/`、`scripts/` 布局）：
 
 ```bash
 sudo useradd -r -s /usr/sbin/nologin candle
-sudo mkdir -p /opt/candle-serve
-sudo cp -r ./* /opt/candle-serve/
+sudo mv candle-serve-<version>-x86_64-unknown-linux-gnu /opt/candle-serve
+sudo chown -R candle:candle /opt/candle-serve
+
+# 以服务用户下载模型（也可以直接把已有 models/ 拷进来）
+cd /opt/candle-serve
+sudo -u candle ./scripts/download.sh
+
 sudo cp deploy/candle-serve.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now candle-serve
 sudo journalctl -u candle-serve -f
 ```
 
-### 8.4 macOS launchd（可选）
+### 9.4 macOS launchd（可选）
 
 ```bash
-sudo mkdir -p /opt/candle-serve
-sudo cp -r ./* /opt/candle-serve/
+sudo mv candle-serve-<version>-aarch64-apple-darwin /opt/candle-serve
+sudo chown -R "$USER":$(id -gn) /opt/candle-serve
+cd /opt/candle-serve
+./scripts/download.sh
+
 cp deploy/com.candle-serve.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/com.candle-serve.plist
+launchctl unload ~/Library/LaunchAgents/com.candle-serve.plist 2>/dev/null || true
+launchctl load -w ~/Library/LaunchAgents/com.candle-serve.plist
 launchctl list | grep candle-serve
 ```
 
-日志位于 `/opt/candle-serve/candle-serve.log`。
+日志位于 `/opt/candle-serve/candle-serve.log`。Apple Silicon 用 `aarch64-apple-darwin` 包，Intel 用 `x86_64-apple-darwin` 包。
 
-### 8.5 Docker
+### 9.5 Windows 服务（NSSM / 任务计划程序）
+
+把 release 包解压到 `C:\candle-serve`，用 NSSM 注册为 Windows 服务（可选）：
+
+```powershell
+nssm install candle-serve "C:\candle-serve\bin\candle-serve.exe" `
+  "serve --config C:\candle-serve\config\config.toml"
+nssm set candle-serve AppDirectory "C:\candle-serve"
+nssm set candle-serve AppStdout "C:\candle-serve\candle-serve.log"
+nssm set candle-serve AppStderr "C:\candle-serve\candle-serve.err.log"
+nssm start candle-serve
+```
+
+没有 NSSM 时，也可以用“任务计划程序”创建开机任务：
+
+```powershell
+schtasks /Create /TN candle-serve /SC ONSTART /RU SYSTEM /RL HIGHEST /F `
+  /TR "\"C:\candle-serve\bin\candle-serve.exe\" serve --config \"C:\candle-serve\config\config.toml\""
+schtasks /Run /TN candle-serve
+```
+
+源码仓库中也可以把路径换成 `C:\candle-serve\target\release\candle-serve.exe`。
+
+### 9.6 Docker
 
 见第 5 节。`models` 目录以 volume 方式挂载，升级镜像不会重复下载模型。
 
 ---
 
-## 9. 性能与内存建议
+## 10. 性能与内存建议
 
 - 首次请求会加载权重，耗时通常几秒到几十秒；之后请求直接复用。
 - `max_loaded_models = 2` 时，最多常驻两个模型；切换模型会触发 LRU 淘汰，下一次请求重新加载。
@@ -437,7 +729,7 @@ launchctl list | grep candle-serve
 - `dtype = "f16"` 可以降低内存占用，但 CPU 上可能更慢；Embedding 建议保持 `f32`。在 Apple Silicon 上启用 Metal 后使用 f16 通常最快。
 - 同一模型的请求会串行执行（每个模型一把推理锁），不同模型可并发的程度取决于内存和 CPU。
 
-### 9.1 实测参考（Apple M4 / 16 GB / macOS / CPU f32）
+### 10.1 实测参考（Apple M4 / 16 GB / macOS / CPU f32）
 
 测试脚本：`python3 scripts/benchmark.py`，服务为 release 构建，短文本为中文，温度 0。数值为预热后多次请求平均值，仅用于横向比较。
 
@@ -482,7 +774,7 @@ Qwen2.5-0.5B + SmolLM2-360M 同时常驻时，服务进程 RSS 约 4.4 GB。macO
 
 ---
 
-## 10. 常见问题
+## 11. 常见问题
 
 **Q：为什么没有 `Qwen2.5-0.3B`？**
 A：官方没有该尺寸。请求 `qwen2.5-0.3b` 会路由到 0.5B。若要使用社区 0.3B，请确认其提供 `*.safetensors`、`config.json`、`tokenizer.json`，然后新增配置：
@@ -536,7 +828,7 @@ A：容器内的 `127.0.0.1` 是容器自身。请把代理地址改成宿主机
 
 ---
 
-## 11. 目录结构
+## 12. 目录结构
 
 ```
 candle-serve/
@@ -544,6 +836,9 @@ candle-serve/
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .env.example
+├── .github/workflows/
+│   ├── ci.yml                  # 三平台测试 + fmt/clippy
+│   └── release.yml             # tag 触发四平台独立包 + GitHub Release
 ├── config/
 │   ├── config.toml             # 本机配置
 │   └── config.docker.toml      # 容器配置
@@ -561,12 +856,15 @@ candle-serve/
 │       ├── sampling.rs
 │       ├── template.rs         # Jinja chat_template
 │       └── weights.rs
-├── scripts/                    # sh / ps1 部署与下载脚本
-├── deploy/candle-serve.service # systemd
-└── models/                     # 下载后生成，git 忽略
+├── scripts/                    # 构建、运行、下载、打包、benchmark 脚本
+├── deploy/
+│   ├── candle-serve.service    # systemd
+│   └── com.candle-serve.plist  # launchd
+├── models/                     # 下载后生成，git 忽略
+└── dist/                       # package.sh / package.ps1 产物，git 忽略
 ```
 
-## 12. 开发
+## 13. 开发
 
 ```bash
 cargo fmt
@@ -579,6 +877,6 @@ cargo build --release
 
 安全提示：服务默认监听 `0.0.0.0:8080` 且不做沙箱隔离。对公网开放时请设置 `api_key`、放在反向代理/内网之后，并只挂载可信的模型文件（BGE-M3 的 `pytorch_model.bin` 通过 Candle 的 pickle 读取器加载）。
 
-## 13. License
+## 14. License
 
 MIT。第三方模型权重遵循其各自许可证（BGE-M3: MIT；XLM-R: MIT；Qwen2.5: Apache-2.0；SmolLM2: Apache-2.0）。

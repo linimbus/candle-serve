@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc 2.35 baseline (Ubuntu 22.04, Debian 12, RHEL 9+)
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          # Both macOS targets are built on an Apple Silicon runner.
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VERSION"
+
+      - name: Verify tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [[ "$CARGO_VERSION" != "$VERSION" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $CARGO_VERSION"
+            echo "Bump the version in Cargo.toml (and Cargo.lock) before tagging."
+            exit 1
+          fi
+
+      - name: Package (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          chmod +x scripts/package.sh scripts/run.sh scripts/download.sh
+          ./scripts/package.sh --target "$TARGET" --version "$VERSION" --output dist
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\scripts\package.ps1 -Target "${{ matrix.target }}" -Version "$env:VERSION" -Output dist
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: candle-serve-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -lh dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body: |
+            Standalone `candle-serve` binaries for Windows, Linux and macOS.
+
+            | Platform | Architecture | Asset |
+            |---|---|---|
+            | Linux | x86_64 (glibc 2.35+) | `candle-serve-*-x86_64-unknown-linux-gnu.tar.gz` |
+            | Windows | x86_64 | `candle-serve-*-x86_64-pc-windows-msvc.zip` |
+            | macOS | Apple Silicon | `candle-serve-*-aarch64-apple-darwin.tar.gz` |
+            | macOS | Intel | `candle-serve-*-x86_64-apple-darwin.tar.gz` |
+
+            Models are **not** bundled in these archives. After extracting:
+
+            ```bash
+            # Linux / macOS
+            ./scripts/download.sh     # downloads models into ./models
+            ./scripts/run.sh          # starts the server on :8080
+            ```
+
+            ```powershell
+            # Windows
+            .\scripts\download.ps1
+            .\scripts\run.ps1
+            ```
+
+            The server is then available at `http://127.0.0.1:8080`.
+            See `README.md` inside the archive for configuration, systemd / launchd / Windows service notes.

@@ -12,9 +12,14 @@ if [[ -f scripts/proxy.env ]]; then
   source scripts/proxy.env
 fi
 
-BIN="$ROOT/target/release/candle-serve"
-if [[ ! -x "$BIN" ]]; then
+# Release packages ship bin/candle-serve; a source checkout builds target/release.
+if [[ -x "$ROOT/bin/candle-serve" ]]; then
+  BIN="$ROOT/bin/candle-serve"
+elif [[ -x "$ROOT/target/release/candle-serve" ]]; then
+  BIN="$ROOT/target/release/candle-serve"
+else
   "$ROOT/scripts/build.sh"
+  BIN="$ROOT/target/release/candle-serve"
 fi
 
 exec "$BIN" serve --config "${CANDLE_SERVE_CONFIG:-$ROOT/config/config.toml}" "$@"

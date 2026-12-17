@@ -19,10 +19,14 @@ if [[ "${CANDLE_NO_PROXY:-0}" == "1" ]]; then
   unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
 fi
 
-BIN="$ROOT/target/release/candle-serve"
-if [[ ! -x "$BIN" ]]; then
+if [[ -x "$ROOT/bin/candle-serve" ]]; then
+  BIN="$ROOT/bin/candle-serve"
+elif [[ -x "$ROOT/target/release/candle-serve" ]]; then
+  BIN="$ROOT/target/release/candle-serve"
+else
   echo "Building candle-serve first..."
   "$ROOT/scripts/build.sh"
+  BIN="$ROOT/target/release/candle-serve"
 fi
 
 exec "$BIN" download --output "${CANDLE_MODELS_DIR:-$ROOT/models}" "$@"

@@ -6,7 +6,7 @@
     <string>com.candle-serve</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/opt/candle-serve/target/release/candle-serve</string>
+        <string>/opt/candle-serve/bin/candle-serve</string>
         <string>serve</string>
         <string>--config</string>
         <string>/opt/candle-serve/config/config.toml</string>
