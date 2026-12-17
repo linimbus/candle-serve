@@ -1,0 +1,23 @@
+[Unit]
+Description=candle-serve local model API (BGE-M3, XLM-R, Qwen2.5, SmolLM2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=candle
+Group=candle
+WorkingDirectory=/opt/candle-serve
+ExecStart=/opt/candle-serve/target/release/candle-serve serve --config /opt/candle-serve/config/config.toml
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=candle_serve=info,tower_http=info
+# Optional:
+# Environment=CANDLE_SERVE_API_KEY=sk-local-change-me
+# Environment=CANDLE_SERVE_DEVICE=cpu
+LimitNOFILE=65535
+# BGE-M3 + Qwen2.5-0.5B are memory hungry; adjust for your host.
+MemoryMax=8G
+
+[Install]
+WantedBy=multi-user.target

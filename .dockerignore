@@ -1,0 +1,11 @@
+target/
+models/
+.git/
+.gitignore
+.env
+.DS_Store
+*.safetensors
+*.bin
+*.pth
+*.gguf
+docs/

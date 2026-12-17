@@ -1,0 +1,42 @@
+services:
+  candle-serve:
+    build:
+      context: .
+      args:
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+    image: candle-serve:latest
+    container_name: candle-serve
+    ports:
+      - "${CANDLE_SERVE_PORT:-8080}:8080"
+    volumes:
+      - ./models:/models
+      - ./config/config.docker.toml:/app/config.toml:ro
+    environment:
+      RUST_LOG: ${RUST_LOG:-candle_serve=info,tower_http=info}
+      CANDLE_SERVE_API_KEY: ${CANDLE_SERVE_API_KEY:-}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # One-shot model downloader:
+  #   docker compose --profile download run --rm downloader
+  downloader:
+    build:
+      context: .
+      args:
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+    image: candle-serve:latest
+    profiles: ["download"]
+    command: ["download", "--output", "/models", "--models", "${CANDLE_MODELS:-all}"]
+    volumes:
+      - ./models:/models
+    environment:
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      HF_TOKEN: ${HF_TOKEN:-}

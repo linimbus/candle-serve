@@ -1,0 +1,21 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Models (large, downloaded separately)
+/models/
+*.safetensors
+*.bin
+*.pth
+*.gguf
+
+# Local environment
+.env
+.venv/
+__pycache__/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

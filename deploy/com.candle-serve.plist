@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.candle-serve</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/candle-serve/target/release/candle-serve</string>
+        <string>serve</string>
+        <string>--config</string>
+        <string>/opt/candle-serve/config/config.toml</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/opt/candle-serve</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/opt/candle-serve/candle-serve.log</string>
+    <key>StandardErrorPath</key>
+    <string>/opt/candle-serve/candle-serve.err.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>RUST_LOG</key>
+        <string>candle_serve=info,tower_http=info</string>
+    </dict>
+</dict>
+</plist>

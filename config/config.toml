@@ -1,0 +1,68 @@
+# candle-serve configuration
+# Paths are resolved relative to this file's directory.
+models_dir = "../models"
+
+[server]
+host = "0.0.0.0"
+port = 8080
+# api_key = "sk-local-change-me"   # uncomment to require: Authorization: Bearer <key>
+cors = true
+# Keep memory bounded when several models are configured. 0 = load everything and keep it.
+max_loaded_models = 2
+body_limit_mb = 16
+# auto | cpu | metal | cuda | cuda:N
+device = "auto"
+# auto | f32 | f16 | bf16
+dtype = "auto"
+
+[defaults]
+embedding = "bge-m3"
+chat = "qwen2.5-0.5b-instruct"
+
+# ---------------------------------------------------------------------------
+# Embedding models
+# ---------------------------------------------------------------------------
+
+[[models]]
+id = "bge-m3"
+type = "embedding"
+path = "bge-m3"
+family = "xlm-roberta"
+pooling = "cls"          # BGE-M3 dense embedding = normalized CLS
+normalize = true
+max_seq_len = 2048       # model supports 8192; raise if you need long documents
+dtype = "f32"
+aliases = ["bge_m3", "baai-bge-m3"]
+
+[[models]]
+id = "xlm-roberta-base"
+type = "embedding"
+path = "xlm-roberta-base"
+family = "xlm-roberta"
+pooling = "mean"
+normalize = true
+max_seq_len = 512
+dtype = "f32"
+aliases = ["xlm-r", "xlmr", "xlm-roberta"]
+
+# ---------------------------------------------------------------------------
+# Chat / causal language models
+# ---------------------------------------------------------------------------
+
+[[models]]
+id = "qwen2.5-0.5b-instruct"
+type = "chat"
+path = "qwen2.5-0.5b-instruct"
+family = "qwen2"
+max_seq_len = 4096
+default_max_tokens = 512
+aliases = ["qwen2.5-0.5b", "qwen2.5-0.3b", "qwen2.5-0.3b-instruct", "qwen"]
+
+[[models]]
+id = "smollm2-360m-instruct"
+type = "chat"
+path = "smollm2-360m-instruct"
+family = "llama"
+max_seq_len = 4096
+default_max_tokens = 512
+aliases = ["smollm2", "smollm"]
