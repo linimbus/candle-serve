@@ -1,0 +1,584 @@
+# candle-serve
+
+基于 **Rust + Candle** 的本地小模型推理服务。一个二进制同时提供 **文本嵌入（Embedding）** 和 **对话生成（Chat / Completion）**，接口兼容 OpenAI SDK 的常用格式，可在 **Windows / Linux / macOS / Docker** 上部署。
+
+支持模型：
+
+| 模型 | 类型 | 权重体积 | 配置中的 id |
+|---|---|---:|---|
+| [BGE-M3](https://huggingface.co/BAAI/bge-m3) | Embedding | ~2.3 GB | `bge-m3` |
+| [XLM-R base](https://huggingface.co/FacebookAI/xlm-roberta-base) | Embedding | ~1.1 GB | `xlm-roberta-base` |
+| [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) | Chat | ~1.0 GB | `qwen2.5-0.5b-instruct` |
+| [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct) | Chat | ~0.7 GB | `smollm2-360m-instruct` |
+
+> **关于 Qwen2.5 0.3B**：Qwen 官方并未发布 `Qwen2.5-0.3B`（官方最小版本是 0.5B）。本项目把 `qwen2.5-0.3b` / `qwen2.5-0.3b-instruct` 作为 `qwen2.5-0.5b-instruct` 的别名，实际加载 0.5B 权重。若你有社区版 0.3B 的 Hugging Face 格式权重（safetensors），可直接新增一个 `[[models]]` 条目加载。
+>
+> **XLM-R** 默认使用 `xlm-roberta-base`；需要 large 时下载 `FacebookAI/xlm-roberta-large` 并新增配置即可（需约 2.2 GB 内存）。
+>
+> **BGE-M3** 当前实现 dense 向量（归一化 CLS pooling），未实现 sparse / ColBERT 多头输出。
+
+---
+
+## 1. 功能
+
+- **OpenAI 兼容接口**
+  - `POST /v1/embeddings`
+  - `POST /v1/chat/completions`（支持 SSE 流式输出）
+  - `POST /v1/completions`
+  - `GET /v1/models`
+  - `GET /health`
+  - `POST /v1/tokenize`
+- **Candle 原生推理**：CPU 开箱即用，可选 Apple Metal、NVIDIA CUDA。
+- **懒加载 + LRU 淘汰**：首次请求才加载权重，`max_loaded_models` 控制常驻内存。
+- **多模型路由**：通过请求里的 `model` 字段选择模型，支持别名。
+- **完整对话模板**：读取 `tokenizer_config.json` 中的 Jinja `chat_template`，Qwen / SmolLM2 多轮对话可直接使用。
+- **纯 Rust 下载器**：自动断点续传、代理、镜像；无需 Python 或 `huggingface-cli`。
+- **跨平台**：同一套 Rust 源码，提供 Windows PowerShell、Linux/macOS Shell、Docker Compose 脚本。
+- **可选的 Bearer Token 鉴权**、CORS、请求体大小限制、健康检查。
+
+## 2. 环境要求
+
+| 项目 | 要求 |
+|---|---|
+| 内存 | 建议 8 GB+；只跑一个 0.5B 模型时 4 GB 可运行 |
+| 磁盘 | 模型约 5.2 GB + 编译产物约 2 GB |
+| Rust | 1.82+（脚本会自动安装 stable） |
+| macOS | Xcode Command Line Tools |
+| Linux | `gcc`/`g++`、`make`（`build-essential`） |
+| Windows | Visual Studio 2022 Build Tools（勾选“使用 C++ 的桌面开发”） |
+| Docker | Docker Engine / Docker Desktop（可选） |
+
+---
+
+## 3. 快速开始（macOS / Linux）
+
+```bash
+cd candle-serve
+
+# 1) 安装 Rust（已有可跳过）
+./scripts/install_rust.sh
+
+# 2) 下载模型（默认下载全部 4 个，约 5.2 GB）
+./scripts/download.sh
+
+# 3) 编译
+./scripts/build.sh
+
+# 4) 启动服务
+./scripts/run.sh
+```
+
+服务默认监听 `http://0.0.0.0:8080`。
+
+一键完成（下载 + 编译 + 启动）：
+
+```bash
+./scripts/quickstart.sh
+# 已有模型，只编译并启动：
+./scripts/quickstart.sh --skip-download
+```
+
+### 网络代理与镜像
+
+仓库内的 `scripts/proxy.env` 已预置：
+
+```bash
+export HTTP_PROXY=http://192.168.3.3:8090
+export HTTPS_PROXY=http://192.168.3.3:8090
+```
+
+`build.sh` / `download.sh` / `run.sh` 会自动 source 该文件；Rust、Cargo、模型下载都会走代理。换环境时修改或删除这个文件即可。
+
+也可以显式指定：
+
+```bash
+./scripts/download.sh --proxy http://192.168.3.3:8090
+./scripts/download.sh --endpoint https://hf-mirror.com
+HF_TOKEN=hf_xxx ./scripts/download.sh        # 需要登录的仓库
+
+# 某些网络下 hf-mirror 直连明显更快（不经过代理）：
+CANDLE_NO_PROXY=1 ./scripts/download.sh --endpoint https://hf-mirror.com
+```
+
+### 只下载部分模型
+
+```bash
+./scripts/download.sh --models bge-m3
+./scripts/download.sh --models qwen2.5-0.5b-instruct,smollm2-360m-instruct
+```
+
+### 下载任意 Hugging Face 仓库
+
+```bash
+./target/release/candle-serve download \
+  --repo Qwen/Qwen2.5-1.5B-Instruct \
+  --dir qwen2.5-1.5b-instruct \
+  --output models
+```
+
+然后在 `config/config.toml` 增加对应的 `[[models]]` 条目即可。
+
+---
+
+## 4. 快速开始（Windows PowerShell）
+
+在“x64 Native Tools Command Prompt for VS 2022”或普通 PowerShell 中：
+
+```powershell
+cd candle-serve
+
+# 安装 Rust（装完后建议新开一个终端）
+powershell -ExecutionPolicy Bypass -File .\scripts\install_rust.ps1
+
+# 下载模型（scripts\proxy.ps1 自动启用代理）
+.\scripts\download.ps1
+
+# 编译
+.\scripts\build.ps1
+
+# 启动
+.\scripts\run.ps1
+```
+
+一键完成：
+
+```powershell
+.\scripts\quickstart.ps1
+.\scripts\quickstart.ps1 --skip-download
+```
+
+如果 PowerShell 阻止脚本执行：
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+Windows 防火墙首次启动时请允许 `candle-serve.exe` 监听端口。
+
+---
+
+## 5. Docker 部署
+
+```bash
+cp .env.example .env          # 已包含 HTTP_PROXY / HTTPS_PROXY
+# 按需修改 .env 中的 CANDLE_SERVE_PORT、CANDLE_SERVE_API_KEY
+
+# 1) 下载模型到宿主机的 ./models（一次性任务）
+docker compose --profile download run --rm downloader
+
+# 2) 构建并启动服务
+docker compose up -d --build
+
+# 3) 检查
+curl http://127.0.0.1:8080/health
+```
+
+常用命令：
+
+```bash
+docker compose logs -f candle-serve
+docker compose down
+docker compose --profile download run --rm downloader   # 补充下载
+```
+
+说明：
+
+- `docker-compose.yml` 将宿主机 `./models` 挂载到容器的 `/models`，模型不会打进镜像。
+- Dockerfile 为多阶段构建，运行时镜像只包含二进制和 CA 证书，CPU 推理。
+- 构建参数会读取 `.env` 中的 `HTTP_PROXY` / `HTTPS_PROXY`；下载容器也会使用同样的代理。
+- 如需只下载部分模型：`CANDLE_MODELS=bge-m3 docker compose --profile download run --rm downloader`。
+- 如果宿主机代理在 `127.0.0.1`，容器内无法直接访问，请改成局域网地址（本项目默认 `192.168.3.3:8090` 可直接使用）。
+
+---
+
+## 6. 调用示例
+
+### 6.1 健康检查
+
+```bash
+curl -s http://127.0.0.1:8080/health | python3 -m json.tool
+```
+
+```json
+{
+  "status": "ok",
+  "version": "0.1.0",
+  "device": "Cpu",
+  "uptime_seconds": 12,
+  "models_configured": 4,
+  "models_loaded": []
+}
+```
+
+### 6.2 文本嵌入（BGE-M3）
+
+```bash
+curl -s http://127.0.0.1:8080/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "bge-m3",
+    "input": ["你好，世界", "Hello world"]
+  }'
+```
+
+返回 OpenAI 格式：
+
+```json
+{
+  "object": "list",
+  "data": [
+    {"object": "embedding", "index": 0, "embedding": [0.0123, "..."]},
+    {"object": "embedding", "index": 1, "embedding": [0.0456, "..."]}
+  ],
+  "model": "bge-m3",
+  "usage": {"prompt_tokens": 12, "total_tokens": 12}
+}
+```
+
+可选参数：
+
+| 参数 | 说明 |
+|---|---|
+| `dimensions` | 截断向量维度（截断后仍会做 L2 归一化） |
+| `normalize` | 是否 L2 归一化，默认取配置 |
+| `encoding_format` | `float`（默认）或 `base64`（小端 f32） |
+
+### 6.3 对话（Qwen2.5-0.5B）
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen2.5-0.5b-instruct",
+    "messages": [
+      {"role": "system", "content": "你是一个简洁的中文助手。"},
+      {"role": "user", "content": "用一句话介绍你自己。"}
+    ],
+    "max_tokens": 128,
+    "temperature": 0.7
+  }'
+```
+
+默认采样参数为 `temperature=0.7`、`top_p=0.9`、`top_k=20`、`repetition_penalty=1.1`，适合 0.3B~0.5B 小模型；请求中可覆盖。需要确定性输出时传 `temperature: 0`。
+
+流式输出：
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "smollm2-360m-instruct",
+    "messages": [{"role": "user", "content": "Write a haiku about Rust."}],
+    "stream": true
+  }'
+```
+
+### 6.4 OpenAI Python SDK
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8080/v1",
+    api_key="not-needed",          # 未配置 api_key 时任意值均可
+)
+
+vec = client.embeddings.create(
+    model="bge-m3",
+    input=["第一条文本", "第二条文本"],
+).data[0].embedding
+
+resp = client.chat.completions.create(
+    model="qwen2.5-0.5b-instruct",
+    messages=[{"role": "user", "content": "你好"}],
+    max_tokens=128,
+)
+print(resp.choices[0].message.content)
+```
+
+### 6.5 原生 Completion
+
+```bash
+curl -s http://127.0.0.1:8080/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen2.5-0.5b-instruct","prompt":"Rust 是一门","max_tokens":64}'
+```
+
+### 6.6 查看模型
+
+```bash
+curl -s http://127.0.0.1:8080/v1/models | python3 -m json.tool
+```
+
+---
+
+## 7. 配置说明
+
+默认配置：`config/config.toml`（Docker 使用 `config/config.docker.toml`）。也可以用 `--config` 或环境变量 `CANDLE_SERVE_CONFIG` 指定。
+
+```toml
+models_dir = "../models"        # 相对当前配置文件目录
+
+[server]
+host = "0.0.0.0"
+port = 8080
+# api_key = "sk-local-change-me"
+cors = true
+max_loaded_models = 2           # 0 = 不限制，全部常驻
+body_limit_mb = 16
+device = "auto"                 # auto | cpu | metal | cuda | cuda:N
+dtype = "auto"                  # auto | f32 | f16 | bf16
+
+[defaults]
+embedding = "bge-m3"
+chat = "qwen2.5-0.5b-instruct"
+```
+
+`[[models]]` 字段：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `id` | 是 | 请求中的模型名 |
+| `type` | 是 | `embedding` 或 `chat` |
+| `path` | 是 | 相对 `models_dir` 或绝对路径 |
+| `family` | 否 | `xlm-roberta` / `bert` / `qwen2` / `llama`，默认从 `config.json` 自动识别 |
+| `dtype` | 否 | 覆盖全局 dtype；Embedding 建议 `f32` |
+| `max_seq_len` | 否 | 最大上下文，默认取模型配置 |
+| `pooling` | 否 | Embedding 池化：`cls` / `mean` / `last` |
+| `normalize` | 否 | 是否 L2 归一化，默认 `true` |
+| `aliases` | 否 | 模型别名列表 |
+| `default_max_tokens` | 否 | Chat 未传 `max_tokens` 时的默认值 |
+
+### 环境变量
+
+| 变量 | 作用 |
+|---|---|
+| `CANDLE_SERVE_CONFIG` | 配置文件路径 |
+| `CANDLE_SERVE_HOST` / `CANDLE_SERVE_PORT` | 监听地址 / 端口 |
+| `CANDLE_SERVE_API_KEY` | 覆盖 API Key；设置后请求需带 `Authorization: Bearer <key>` |
+| `CANDLE_SERVE_DEVICE` | `cpu` / `metal` / `cuda` / `auto` |
+| `CANDLE_SERVE_MODELS_DIR` | 覆盖模型根目录 |
+| `RUST_LOG` | 日志级别，如 `candle_serve=debug` |
+| `HF_TOKEN` | 下载私有/受限模型时使用 |
+
+### 设备与精度
+
+| 场景 | 编译 | 配置 |
+|---|---|---|
+| 通用 CPU | `./scripts/build.sh` | `device = "auto"` 或 `"cpu"` |
+| macOS Metal | `CANDLE_METAL=1 ./scripts/build.sh` | `device = "metal"` |
+| Linux NVIDIA CUDA | `CANDLE_CUDA=1 ./scripts/build.sh` | `device = "cuda"` |
+| 低内存 | 任意 | `dtype = "f16"`、`max_loaded_models = 1` |
+
+> Metal / CUDA 需要对应驱动与工具链；macOS Metal 需要完整 Xcode（含 Metal 工具链），只有 Command Line Tools 时请使用 CPU。Docker 镜像默认只编译 CPU。
+
+---
+
+## 8. 部署方式
+
+### 8.1 Shell 脚本
+
+- `scripts/build.sh`：编译 release，可在 macOS/Linux 使用；`CANDLE_NATIVE=0` 可关闭 `target-cpu=native`。
+- `scripts/run.sh`：启动服务，透传 `--port`、`--device` 等参数。
+- `scripts/download.sh`：下载模型并自动续传。
+- `scripts/quickstart.sh`：安装 Rust、下载、编译、启动。
+- `scripts/install_rust.sh`：安装 Rust。
+
+### 8.2 Windows PowerShell
+
+对应文件：`install_rust.ps1`、`build.ps1`、`download.ps1`、`run.ps1`、`quickstart.ps1`。
+
+使用 NSSM 注册为 Windows 服务（可选）：
+
+```powershell
+nssm install candle-serve "C:\candle-serve\target\release\candle-serve.exe" `
+  "serve --config C:\candle-serve\config\config.toml"
+nssm set candle-serve AppDirectory "C:\candle-serve"
+nssm start candle-serve
+```
+
+### 8.3 systemd（Linux）
+
+```bash
+sudo useradd -r -s /usr/sbin/nologin candle
+sudo mkdir -p /opt/candle-serve
+sudo cp -r ./* /opt/candle-serve/
+sudo cp deploy/candle-serve.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now candle-serve
+sudo journalctl -u candle-serve -f
+```
+
+### 8.4 macOS launchd（可选）
+
+```bash
+sudo mkdir -p /opt/candle-serve
+sudo cp -r ./* /opt/candle-serve/
+cp deploy/com.candle-serve.plist ~/Library/LaunchAgents/
+launchctl load ~/Library/LaunchAgents/com.candle-serve.plist
+launchctl list | grep candle-serve
+```
+
+日志位于 `/opt/candle-serve/candle-serve.log`。
+
+### 8.5 Docker
+
+见第 5 节。`models` 目录以 volume 方式挂载，升级镜像不会重复下载模型。
+
+---
+
+## 9. 性能与内存建议
+
+- 首次请求会加载权重，耗时通常几秒到几十秒；之后请求直接复用。
+- `max_loaded_models = 2` 时，最多常驻两个模型；切换模型会触发 LRU 淘汰，下一次请求重新加载。
+- 只做 Embedding：可把 `max_loaded_models` 设为 `0` 或 `1`，并只保留 `bge-m3`。
+- BGE-M3 支持 8192 token，但长文本的注意力开销是平方级；默认限制为 2048，可按需调大。
+- Chat 默认最大上下文 4096，`max_tokens` 会被自动裁剪到上下文剩余空间。
+- `dtype = "f16"` 可以降低内存占用，但 CPU 上可能更慢；Embedding 建议保持 `f32`。在 Apple Silicon 上启用 Metal 后使用 f16 通常最快。
+- 同一模型的请求会串行执行（每个模型一把推理锁），不同模型可并发的程度取决于内存和 CPU。
+
+### 9.1 实测参考（Apple M4 / 16 GB / macOS / CPU f32）
+
+测试脚本：`python3 scripts/benchmark.py`，服务为 release 构建，短文本为中文，温度 0。数值为预热后多次请求平均值，仅用于横向比较。
+
+Embedding：
+
+| 模型 | 场景 | 延迟 | 吞吐 |
+|---|---|---:|---:|
+| BGE-M3 | 单条短文本 | 57.0 ms | 17.5 req/s |
+| BGE-M3 | 批量 9 条 | 174.3 ms | 51.6 texts/s |
+| BGE-M3 | 批量 32 条 | 498.8 ms | 64.2 texts/s |
+| BGE-M3 | 单条 771 token | 2072 ms | 372 token/s |
+| XLM-R base | 单条短文本 | 20.6 ms | 48.5 req/s |
+| XLM-R base | 批量 9 条 | 57.7 ms | 155.8 texts/s |
+| XLM-R base | 批量 32 条 | 159.3 ms | 200.9 texts/s |
+| XLM-R base | 单条 512 token | 418.6 ms | 1223 token/s |
+
+Chat（非流式，包含 prompt prefill）：
+
+| 模型 | 场景 | 延迟 | 解码速度 |
+|---|---|---:|---:|
+| Qwen2.5-0.5B | prompt 36 + 输出 64 | 2.63 s | 24.3 token/s |
+| Qwen2.5-0.5B | prompt 44 + 输出 128 | 5.41 s | 23.7 token/s |
+| Qwen2.5-0.5B | prompt 780 + 输出 32 | 4.37 s | prefill ≈360 token/s |
+| SmolLM2-360M | prompt 37 + 输出 26（EOS 提前结束） | 0.90 s | 28.8 token/s |
+| SmolLM2-360M | prompt 40 + 输出 128 | 4.41 s | 29.0 token/s |
+| SmolLM2-360M | prompt 617 + 输出 30 | 3.78 s | prefill ≈376 token/s |
+
+流式（短 prompt）：Qwen2.5-0.5B TTFT 约 146 ms、稳定输出约 25 token/s；SmolLM2-360M TTFT 约 138 ms、稳定输出约 34 token/s（Smol 输出较短，样本波动较大）。
+
+冷启动加载与常驻内存（单模型进程、f32）：
+
+| 模型 | 加载耗时 | RSS |
+|---|---:|---:|
+| BGE-M3 | 1.26 s | ≈1.7 GB |
+| XLM-R base | 2.13 s | ≈1.5 GB |
+| Qwen2.5-0.5B | 2.74 s | ≈2.0 GB |
+| SmolLM2-360M | 1.28 s | ≈1.6 GB |
+
+Qwen2.5-0.5B + SmolLM2-360M 同时常驻时，服务进程 RSS 约 4.4 GB。macOS 会压缩部分内存，RSS 只作参考；文件缓存命中时模型加载可降到 0.3~1.8 s。
+
+质量观察：BGE-M3 的相关/无关句余弦相似度约 `0.872 / 0.434`，区分度良好；XLM-R base 未针对句向量训练，相关/无关句约 `0.997 / 0.995`，不适合直接做语义检索，建议用于编码器特征或微调后使用。Qwen2.5-0.5B 中文表达更自然，但小模型仍可能出现事实错误；SmolLM2-360M 英文更流畅，中文能力较弱。
+
+---
+
+## 10. 常见问题
+
+**Q：为什么没有 `Qwen2.5-0.3B`？**
+A：官方没有该尺寸。请求 `qwen2.5-0.3b` 会路由到 0.5B。若要使用社区 0.3B，请确认其提供 `*.safetensors`、`config.json`、`tokenizer.json`，然后新增配置：
+
+```toml
+[[models]]
+id = "qwen2.5-0.3b-custom"
+type = "chat"
+path = "qwen2.5-0.3b-custom"
+family = "qwen2"
+```
+
+**Q：下载超时 / 连接 huggingface.co 失败？**
+A：确认 `scripts/proxy.env` 中的代理可访问；或使用镜像：
+
+```bash
+./scripts/download.sh --endpoint https://hf-mirror.com
+```
+
+**Q：BGE-M3 只有 `pytorch_model.bin`，能加载吗？**
+A：可以，Candle 支持读取 PyTorch pth。若遇到 pickle 解析问题，可用仓库内的 `scripts/convert_to_safetensors.py` 转换后重试。
+
+**Q：首次请求很慢 / 内存突然上涨？**
+A：这是懒加载权重导致的。可在启动后先发一次请求预热，或把常用的两个模型先请求一遍。
+
+**Q：401 Unauthorized？**
+A：配置了 `api_key` 后，所有 `/v1/*` 请求都需要：
+
+```bash
+-H "Authorization: Bearer $CANDLE_SERVE_API_KEY"
+```
+
+`/health` 和 `/` 不需要鉴权。
+
+**Q：Windows 编译报 `link.exe not found`？**
+A：安装 Visual Studio 2022 Build Tools，选择“使用 C++ 的桌面开发”，然后在 “x64 Native Tools Command Prompt” 中执行编译。
+
+**Q：端口被占用？**
+A：`./scripts/run.sh --port 9000`，或修改配置文件的 `server.port`。
+
+**Q：如何启用 macOS Metal？**
+
+```bash
+CANDLE_METAL=1 ./scripts/build.sh
+# config/config.toml: device = "metal"
+./scripts/run.sh
+```
+
+**Q：Docker 容器访问不到代理？**
+A：容器内的 `127.0.0.1` 是容器自身。请把代理地址改成宿主机局域网 IP（默认 `192.168.3.3:8090` 就是局域网地址）。
+
+---
+
+## 11. 目录结构
+
+```
+candle-serve/
+├── Cargo.toml
+├── Dockerfile
+├── docker-compose.yml
+├── .env.example
+├── config/
+│   ├── config.toml             # 本机配置
+│   └── config.docker.toml      # 容器配置
+├── src/
+│   ├── main.rs                 # CLI
+│   ├── server.rs               # axum 路由与启动
+│   ├── api.rs                  # OpenAI 兼容接口
+│   ├── manager.rs              # 懒加载 + LRU
+│   ├── download.rs             # HF 下载器（续传/代理/镜像）
+│   ├── config.rs
+│   ├── error.rs
+│   └── models/
+│       ├── encoder.rs          # XLM-R / BGE-M3 encoder
+│       ├── causal.rs           # Qwen2 / Llama(SmolLM2)
+│       ├── sampling.rs
+│       ├── template.rs         # Jinja chat_template
+│       └── weights.rs
+├── scripts/                    # sh / ps1 部署与下载脚本
+├── deploy/candle-serve.service # systemd
+└── models/                     # 下载后生成，git 忽略
+```
+
+## 12. 开发
+
+```bash
+cargo fmt
+cargo clippy --all-targets
+cargo test
+cargo build --release
+```
+
+接口字段与 OpenAI 保持兼容，但只实现小模型常用子集（单个 `n`、无工具调用执行、无多模态）。模型权重来自 Hugging Face，请遵守各模型许可证。
+
+安全提示：服务默认监听 `0.0.0.0:8080` 且不做沙箱隔离。对公网开放时请设置 `api_key`、放在反向代理/内网之后，并只挂载可信的模型文件（BGE-M3 的 `pytorch_model.bin` 通过 Candle 的 pickle 读取器加载）。
+
+## 13. License
+
+MIT。第三方模型权重遵循其各自许可证（BGE-M3: MIT；XLM-R: MIT；Qwen2.5: Apache-2.0；SmolLM2: Apache-2.0）。
